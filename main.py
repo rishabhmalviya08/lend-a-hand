@@ -71,6 +71,14 @@ URGENCY_LABEL = {
     "urgent": "\U0001f534 Urgent",
 }
 
+class ElevenLabsPayload(BaseModel):
+    name: str
+    phone: str
+    location: str
+    task_description: str
+    urgency: str
+    estimated_pay: Optional[str] = None
+
 # --- Discord Bot ---
 
 intents = discord.Intents.default()
@@ -170,6 +178,16 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="LendAHand", lifespan=lifespan)
 
+# --- Mapping Helper ---
+def map_to_discord_category(description: str) -> Category:
+    """Guesses the category based on keywords in the description"""
+    desc = description.lower()
+    if any(word in desc for word in ["pipe", "leak", "sink", "faucet", "toilet"]): return Category.plumbing
+    if any(word in desc for word in ["light", "wire", "outlet", "spark", "electricity"]): return Category.electrical
+    if any(word in desc for word in ["mow", "lawn", "leaves", "yard", "garden"]): return Category.yard_work
+    if any(word in desc for word in ["lift", "box", "furniture", "move", "heavy"]): return Category.moving
+    if any(word in desc for word in ["food", "store", "buy", "grocery", "shopping"]): return Category.grocery
+    return Category.general_help
 
 def build_embed(job: JobRequest) -> discord.Embed:
     emoji = CATEGORY_EMOJI.get(job.category.value, "\U0001f91d")
@@ -213,11 +231,46 @@ def build_embed(job: JobRequest) -> discord.Embed:
     return embed
 
 
+# @app.post("/jobs")
+# async def post_job(job: JobRequest):
+#     if not bot.is_ready() or job_channel is None:
+#         raise HTTPException(status_code=503, detail="Discord bot is not ready")
+
+#     embed = build_embed(job)
+
+#     future = asyncio.run_coroutine_threadsafe(
+#         job_channel.send(embed=embed), bot_loop
+#     )
+#     message = future.result(timeout=10)
+
+#     asyncio.run_coroutine_threadsafe(
+#         message.add_reaction("\u2705"), bot_loop
+#     ).result(timeout=5)
+
+#     # Store the original embed so we can restore on un-claim
+#     original_embeds[message.id] = embed
+
+#     return {"status": "posted", "message_id": message.id}
+
 @app.post("/jobs")
-async def post_job(job: JobRequest):
+async def post_job(payload: ElevenLabsPayload):
     if not bot.is_ready() or job_channel is None:
         raise HTTPException(status_code=503, detail="Discord bot is not ready")
 
+    # Mapping ElevenLabs data into the JobRequest format the Bot needs
+    job = JobRequest(
+        title=f"Request from {payload.name}", # Auto-generated title
+        description=payload.task_description,
+        category=map_to_discord_category(payload.task_description),
+        location=payload.location,
+        # Maps "urgent" string to the Urgency Enum, otherwise defaults to normal
+        urgency=Urgency.urgent if "urgent" in payload.urgency.lower() else Urgency.normal,
+        estimated_pay=payload.estimated_pay,
+        caller_name=payload.name,
+        contact_info=payload.phone
+    )
+
+    # Use the existing logic to send it to Discord
     embed = build_embed(job)
 
     future = asyncio.run_coroutine_threadsafe(
@@ -226,14 +279,12 @@ async def post_job(job: JobRequest):
     message = future.result(timeout=10)
 
     asyncio.run_coroutine_threadsafe(
-        message.add_reaction("\u2705"), bot_loop
+        message.add_reaction("✅"), bot_loop
     ).result(timeout=5)
 
-    # Store the original embed so we can restore on un-claim
     original_embeds[message.id] = embed
 
     return {"status": "posted", "message_id": message.id}
-
 
 @app.get("/health")
 async def health():
