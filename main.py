@@ -1,0 +1,249 @@
+import os
+import asyncio
+import threading
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Optional
+
+import discord
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+
+load_dotenv()
+
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+DISCORD_CHANNEL = os.getenv("DISCORD_CHANNEL")
+
+# --- Enums & Models ---
+
+class Category(str, Enum):
+    plumbing = "plumbing"
+    electrical = "electrical"
+    moving = "moving"
+    yard_work = "yard_work"
+    grocery = "grocery"
+    cleaning = "cleaning"
+    companionship = "companionship"
+    tech_help = "tech_help"
+    general_help = "general_help"
+
+
+class Urgency(str, Enum):
+    low = "low"
+    normal = "normal"
+    urgent = "urgent"
+
+
+class JobRequest(BaseModel):
+    title: str
+    description: str
+    category: Category
+    location: str
+    urgency: Urgency = Urgency.normal
+    estimated_pay: Optional[str] = None
+    caller_name: Optional[str] = None
+    contact_info: Optional[str] = None
+
+
+CATEGORY_EMOJI = {
+    "plumbing": "\U0001f527",
+    "electrical": "\u26a1",
+    "moving": "\U0001f4e6",
+    "yard_work": "\U0001f33f",
+    "grocery": "\U0001f6d2",
+    "cleaning": "\U0001f9f9",
+    "companionship": "\U0001f4ac",
+    "tech_help": "\U0001f4bb",
+    "general_help": "\U0001f91d",
+}
+
+URGENCY_COLOR = {
+    "low": 0x2ECC71,      # green
+    "normal": 0x3498DB,    # blue
+    "urgent": 0xE74C3C,    # red
+}
+
+URGENCY_LABEL = {
+    "low": "\U0001f7e2 Low",
+    "normal": "\U0001f535 Normal",
+    "urgent": "\U0001f534 Urgent",
+}
+
+# --- Discord Bot ---
+
+intents = discord.Intents.default()
+intents.reactions = True
+
+bot = discord.Client(intents=intents)
+bot_loop: Optional[asyncio.AbstractEventLoop] = None
+job_channel: Optional[discord.TextChannel] = None
+original_embeds: dict[int, discord.Embed] = {}  # message_id -> original embed
+claimed_jobs: set[int] = set()  # message_ids that are already claimed
+
+
+@bot.event
+async def on_ready():
+    global bot_loop, job_channel
+    bot_loop = asyncio.get_running_loop()
+    print(f"Discord bot logged in as {bot.user}")
+
+    if DISCORD_CHANNEL:
+        channel = bot.get_channel(int(DISCORD_CHANNEL))
+        if channel is None:
+            channel = await bot.fetch_channel(int(DISCORD_CHANNEL))
+        job_channel = channel
+        print(f"Job channel: #{job_channel.name}")
+    else:
+        print("WARNING: DISCORD_CHANNEL not set")
+
+
+@bot.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    if payload.user_id == bot.user.id:
+        return
+    if str(payload.emoji) != "\u2705":
+        return
+    if job_channel is None or payload.channel_id != job_channel.id:
+        return
+
+    if payload.message_id in claimed_jobs:
+        return
+
+    message = await job_channel.fetch_message(payload.message_id)
+    user = await bot.fetch_user(payload.user_id)
+
+    # Edit the original embed to show it's been claimed
+    if message.embeds:
+        embed = message.embeds[0].copy()
+        embed.color = 0x95A5A6  # grey out
+        embed.description = f"~~{embed.description}~~" if embed.description else embed.description
+        embed.add_field(name="\u200b", value="**\u2500\u2500 Claimed \u2500\u2500**", inline=False)
+        embed.add_field(name="\u2705 Claimed By", value=f"**{user.display_name}**", inline=False)
+        embed.set_footer(text="Claimed  \u2022  LendAHand")
+        await message.edit(embed=embed)
+
+    claimed_jobs.add(payload.message_id)
+    await job_channel.send(f"\u2705 **{user.display_name}** has claimed this job!")
+
+
+@bot.event
+async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
+    if str(payload.emoji) != "\u2705":
+        return
+    if job_channel is None or payload.channel_id != job_channel.id:
+        return
+
+    # Repost the job as a new embed (original stays greyed out)
+    if payload.message_id in original_embeds:
+        embed = original_embeds.pop(payload.message_id)
+        claimed_jobs.discard(payload.message_id)
+        new_msg = await job_channel.send(
+            content="\U0001f504 **Job reposted** — this job is available again!",
+            embed=embed,
+        )
+        await new_msg.add_reaction("\u2705")
+        original_embeds[new_msg.id] = embed
+
+
+def run_bot():
+    if not DISCORD_TOKEN:
+        print("WARNING: DISCORD_TOKEN not set — bot will not start")
+        return
+    bot.run(DISCORD_TOKEN)
+
+
+# --- FastAPI ---
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    thread = threading.Thread(target=run_bot, daemon=True)
+    thread.start()
+    # Wait briefly for bot to connect
+    for _ in range(30):
+        if bot.is_ready():
+            break
+        await asyncio.sleep(0.5)
+    yield
+
+
+app = FastAPI(title="LendAHand", lifespan=lifespan)
+
+
+def build_embed(job: JobRequest) -> discord.Embed:
+    emoji = CATEGORY_EMOJI.get(job.category.value, "\U0001f91d")
+    color = URGENCY_COLOR.get(job.urgency.value, 0x3498DB)
+    urgency_label = URGENCY_LABEL.get(job.urgency.value, "\U0001f535 Normal")
+
+    # Description with urgent banner
+    description = job.description
+    if job.urgency == Urgency.urgent:
+        description = f"> \U0001f6a8 **URGENT REQUEST**\n\n{description}"
+
+    embed = discord.Embed(
+        title=f"{emoji} {job.title}",
+        description=description,
+        color=color,
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    # Author branding
+    avatar_url = bot.user.display_avatar.url if bot.user else None
+    embed.set_author(name="LendAHand  \u2022  Community Help", icon_url=avatar_url)
+
+    # ── Details section ──
+    embed.add_field(name="\u200b", value="**\u2500\u2500 Details \u2500\u2500**", inline=False)
+    embed.add_field(name="\U0001f4cd Location", value=job.location, inline=True)
+    embed.add_field(name="\U0001f4c2 Category", value=f"{emoji} {job.category.value.replace('_', ' ').title()}", inline=True)
+    embed.add_field(name="\U0001f6a8 Urgency", value=urgency_label, inline=True)
+
+    if job.estimated_pay:
+        embed.add_field(name="\U0001f4b0 Est. Pay", value=job.estimated_pay, inline=True)
+
+    # ── Requester section ──
+    if job.caller_name or job.contact_info:
+        embed.add_field(name="\u200b", value="**\u2500\u2500 Requester \u2500\u2500**", inline=False)
+        if job.caller_name:
+            embed.add_field(name="\U0001f464 Requested By", value=job.caller_name, inline=True)
+        if job.contact_info:
+            embed.add_field(name="\U0001f4de Contact", value=job.contact_info, inline=True)
+
+    embed.set_footer(text="React \u2705 to claim this job  \u2022  LendAHand")
+    return embed
+
+
+@app.post("/jobs")
+async def post_job(job: JobRequest):
+    if not bot.is_ready() or job_channel is None:
+        raise HTTPException(status_code=503, detail="Discord bot is not ready")
+
+    embed = build_embed(job)
+
+    future = asyncio.run_coroutine_threadsafe(
+        job_channel.send(embed=embed), bot_loop
+    )
+    message = future.result(timeout=10)
+
+    asyncio.run_coroutine_threadsafe(
+        message.add_reaction("\u2705"), bot_loop
+    ).result(timeout=5)
+
+    # Store the original embed so we can restore on un-claim
+    original_embeds[message.id] = embed
+
+    return {"status": "posted", "message_id": message.id}
+
+
+@app.get("/health")
+async def health():
+    return {
+        "status": "ok",
+        "bot_connected": bot.is_ready(),
+        "channel_id": DISCORD_CHANNEL,
+    }
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
