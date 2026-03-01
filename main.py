@@ -1,5 +1,6 @@
 import os
 import asyncio
+import logging
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -8,13 +9,23 @@ from typing import Optional
 
 import discord
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
+
+# --- Logging ---
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("lendahand")
 
 load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 DISCORD_CHANNEL = os.getenv("DISCORD_CHANNEL")
+
+logger.info("DISCORD_TOKEN set: %s", bool(DISCORD_TOKEN))
+logger.info("DISCORD_CHANNEL: %s", DISCORD_CHANNEL)
 
 # --- Enums & Models ---
 
@@ -87,16 +98,16 @@ claimed_jobs: set[int] = set()  # message_ids that are already claimed
 async def on_ready():
     global bot_loop, job_channel
     bot_loop = asyncio.get_running_loop()
-    print(f"Discord bot logged in as {bot.user}")
+    logger.info("Discord bot logged in as %s", bot.user)
 
     if DISCORD_CHANNEL:
         channel = bot.get_channel(int(DISCORD_CHANNEL))
         if channel is None:
             channel = await bot.fetch_channel(int(DISCORD_CHANNEL))
         job_channel = channel
-        print(f"Job channel: #{job_channel.name}")
+        logger.info("Job channel: #%s (ID: %s)", job_channel.name, job_channel.id)
     else:
-        print("WARNING: DISCORD_CHANNEL not set")
+        logger.warning("DISCORD_CHANNEL not set — bot has no target channel")
 
 
 @bot.event
@@ -109,8 +120,10 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         return
 
     if payload.message_id in claimed_jobs:
+        logger.info("Job %s already claimed, ignoring reaction from user %s", payload.message_id, payload.user_id)
         return
 
+    logger.info("User %s claiming job %s", payload.user_id, payload.message_id)
     message = await job_channel.fetch_message(payload.message_id)
     user = await bot.fetch_user(payload.user_id)
 
@@ -125,6 +138,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         await message.edit(embed=embed)
 
     claimed_jobs.add(payload.message_id)
+    logger.info("Job %s claimed by %s (%s)", payload.message_id, user.display_name, user.id)
     await job_channel.send(f"\u2705 **{user.display_name}** has claimed this job!")
 
 
@@ -136,6 +150,7 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
         return
 
     # Repost the job as a new embed (original stays greyed out)
+    logger.info("Reaction removed on job %s by user %s", payload.message_id, payload.user_id)
     if payload.message_id in original_embeds:
         embed = original_embeds.pop(payload.message_id)
         claimed_jobs.discard(payload.message_id)
@@ -149,8 +164,9 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
 
 def run_bot():
     if not DISCORD_TOKEN:
-        print("WARNING: DISCORD_TOKEN not set — bot will not start")
+        logger.warning("DISCORD_TOKEN not set — bot will not start")
         return
+    logger.info("Starting Discord bot...")
     bot.run(DISCORD_TOKEN)
 
 
@@ -158,17 +174,30 @@ def run_bot():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logger.info("Starting application lifespan...")
     thread = threading.Thread(target=run_bot, daemon=True)
     thread.start()
     # Wait briefly for bot to connect
-    for _ in range(30):
+    for i in range(30):
         if bot.is_ready():
+            logger.info("Discord bot ready after %.1fs", i * 0.5)
             break
         await asyncio.sleep(0.5)
+    else:
+        logger.warning("Discord bot did not become ready within 15s")
     yield
+    logger.info("Application shutting down")
 
 
 app = FastAPI(title="LendAHand", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    logger.info("%s %s (client: %s)", request.method, request.url.path, request.client.host if request.client else "unknown")
+    response = await call_next(request)
+    logger.info("%s %s -> %s", request.method, request.url.path, response.status_code)
+    return response
 
 
 def build_embed(job: JobRequest) -> discord.Embed:
@@ -213,9 +242,18 @@ def build_embed(job: JobRequest) -> discord.Embed:
     return embed
 
 
+@app.get("/")
+async def root():
+    logger.info("Root endpoint hit")
+    return {"service": "LendAHand", "status": "running", "docs": "/docs"}
+
+
 @app.post("/jobs")
 async def post_job(job: JobRequest):
+    logger.info("POST /jobs — title=%s, category=%s, urgency=%s", job.title, job.category.value, job.urgency.value)
+
     if not bot.is_ready() or job_channel is None:
+        logger.error("Bot not ready (is_ready=%s, channel=%s)", bot.is_ready(), job_channel)
         raise HTTPException(status_code=503, detail="Discord bot is not ready")
 
     embed = build_embed(job)
@@ -232,11 +270,13 @@ async def post_job(job: JobRequest):
     # Store the original embed so we can restore on un-claim
     original_embeds[message.id] = embed
 
+    logger.info("Job posted — message_id=%s, title=%s", message.id, job.title)
     return {"status": "posted", "message_id": message.id}
 
 
 @app.get("/health")
 async def health():
+    logger.info("Health check — bot_connected=%s, channel=%s", bot.is_ready(), DISCORD_CHANNEL)
     return {
         "status": "ok",
         "bot_connected": bot.is_ready(),
@@ -246,4 +286,6 @@ async def health():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    port = int(os.getenv("PORT", 8000))
+    logger.info("Starting server on 0.0.0.0:%s", port)
+    uvicorn.run(app, host="0.0.0.0", port=port)
